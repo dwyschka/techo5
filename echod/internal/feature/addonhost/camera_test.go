@@ -6,6 +6,7 @@ import (
 	"image/jpeg"
 	"math/rand"
 	"reflect"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +25,7 @@ type fakeCameraBackend struct {
 	img   *image.RGBA
 	stil  error
 	shown []bool // asked, for each view put up
+	whole []bool // full, for each still taken
 }
 
 func (f *fakeCameraBackend) cameras(string) []config.Camera { return f.cams }
@@ -47,7 +49,10 @@ func (f *fakeCameraBackend) end(why string) {
 	defer f.mu.Unlock()
 	f.v.Until, f.why = time.Time{}, why
 }
-func (f *fakeCameraBackend) still(string) (string, *image.RGBA, error) {
+func (f *fakeCameraBackend) still(_ string, full bool) (string, *image.RGBA, error) {
+	f.mu.Lock()
+	f.whole = append(f.whole, full)
+	f.mu.Unlock()
 	return "camera.door", f.img, f.stil
 }
 func (f *fakeCameraBackend) view() (home.CameraView, bool) {
@@ -87,11 +92,11 @@ func TestDeviceCameraScreenOff(t *testing.T) {
 	if err := r.c.CameraOpen("look", door, 0, time.Time{}); addonapi.CodeOf(err) != addonapi.CodeBusy || s.lit != 1 {
 		t.Errorf("switched in the dark: %v, lit %d times", err, s.lit)
 	}
-	if _, err := r.c.CameraStill("look"); addonapi.CodeOf(err) != addonapi.CodeBusy {
+	if _, err := r.c.CameraStill("look", false); addonapi.CodeOf(err) != addonapi.CodeBusy {
 		t.Errorf("a still in the dark: %v", err)
 	}
 	s.on = true
-	if _, err := r.c.CameraStill("look"); err != nil {
+	if _, err := r.c.CameraStill("look", false); err != nil {
 		t.Errorf("a still with the screen on: %v", err)
 	}
 }
@@ -114,7 +119,7 @@ func TestNoCameraViewWithoutADisplay(t *testing.T) {
 	if err := r.c.CameraOpen("look", home.CameraID("camera.door"), 0, time.Now()); addonapi.CodeOf(err) != addonapi.CodeBusy {
 		t.Errorf("a view with no display: %v", err)
 	}
-	if _, err := r.c.CameraStill("look"); addonapi.CodeOf(err) != addonapi.CodeBusy {
+	if _, err := r.c.CameraStill("look", false); addonapi.CodeOf(err) != addonapi.CodeBusy {
 		t.Errorf("a still with no display: %v", err)
 	}
 }
@@ -187,12 +192,65 @@ func TestDeviceCameraTimeUp(t *testing.T) {
 	}
 }
 
+// A code is read in the view's whole picture with the display's readers, and refused as a still would be;
+// without readers (the Spot, a Dot) it is unavailable.
+func TestDeviceCameraBarcode(t *testing.T) {
+	r := newCameraRig()
+	r.b.img = image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	if _, err := r.c.CameraBarcode("look", addonapi.BarcodeProduct); addonapi.CodeOf(err) != addonapi.CodeUnavailable {
+		t.Errorf("with no readers: %v", err)
+	}
+	var read []string
+	r.c.reader = func(kind string, img image.Image) (string, bool) {
+		read = append(read, kind)
+		if img.Bounds().Dx() != 1280 {
+			t.Errorf("read a picture %v wide", img.Bounds().Dx())
+		}
+		return "4006381333931", true
+	}
+	clock := time.Unix(1000, 0)
+	r.c.now = func() time.Time { return clock }
+	// A code is given once a second read agrees with the first.
+	if code, err := r.c.CameraBarcode("look", addonapi.BarcodeProduct); err != nil || code != "" {
+		t.Errorf("given after one read: %q, %v", code, err)
+	}
+	clock = clock.Add(time.Second)
+	code, err := r.c.CameraBarcode("look", addonapi.BarcodeProduct)
+	if err != nil || code != "4006381333931" || !slices.Equal(read, []string{addonapi.BarcodeProduct, addonapi.BarcodeProduct}) || !slices.Equal(r.b.whole, []bool{true, true}) {
+		t.Errorf("read %q (%v, whole %v): %v", code, read, r.b.whole, err)
+	}
+	// Given, it is read afresh; a read too long after the first, or of another code, starts again.
+	if code, _ := r.c.CameraBarcode("look", addonapi.BarcodeProduct); code != "" {
+		t.Errorf("given again at once: %q", code)
+	}
+	clock = clock.Add(cameraReadAgree + time.Millisecond)
+	if code, _ := r.c.CameraBarcode("look", addonapi.BarcodeProduct); code != "" {
+		t.Errorf("given past %v: %q", cameraReadAgree, code)
+	}
+	if code, _ := r.c.CameraBarcode("other", addonapi.BarcodeProduct); code != "" {
+		t.Errorf("given to another add-on: %q", code)
+	}
+	read = read[:1]
+	r.b.stil = home.ErrNoPicture
+	if _, err := r.c.CameraBarcode("look", addonapi.BarcodeQR); addonapi.CodeOf(err) != addonapi.CodeUnavailable {
+		t.Errorf("no picture: %v", err)
+	}
+	r.b.stil = nil
+	r.c.scr = &fakeCameraScreen{}
+	if _, err := r.c.CameraBarcode("look", addonapi.BarcodeQR); addonapi.CodeOf(err) != addonapi.CodeBusy {
+		t.Errorf("during a call: %v", err)
+	}
+	if len(read) != 1 {
+		t.Errorf("read %v times", len(read))
+	}
+}
+
 // Nothing goes up and no still is taken while the device needs its screen, and a still always fits.
 func TestDeviceCameraStill(t *testing.T) {
 	r := newCameraRig()
 	r.b.img = image.NewRGBA(image.Rect(0, 0, 1280, 800))
 	rand.New(rand.NewSource(1)).Read(r.b.img.Pix) // noise: the largest a JPEG gets
-	s, err := r.c.CameraStill("look")
+	s, err := r.c.CameraStill("look", false)
 	if err != nil || len(s.JPEG) == 0 || len(s.JPEG) > addonapi.MaxImage || s.Width != 1280 || s.Height != 800 || s.Camera != home.CameraID("camera.door") {
 		t.Fatalf("a still of %d bytes, %dx%d: %v", len(s.JPEG), s.Width, s.Height, err)
 	}
@@ -200,11 +258,11 @@ func TestDeviceCameraStill(t *testing.T) {
 		t.Errorf("it reads as %+v: %v", cfg, err)
 	}
 	r.b.stil = home.ErrNoPicture
-	if _, err := r.c.CameraStill("look"); addonapi.CodeOf(err) != addonapi.CodeUnavailable {
+	if _, err := r.c.CameraStill("look", false); addonapi.CodeOf(err) != addonapi.CodeUnavailable {
 		t.Errorf("no picture: %v", err)
 	}
 	r.c.scr = &fakeCameraScreen{}
-	if _, err := r.c.CameraStill("look"); addonapi.CodeOf(err) != addonapi.CodeBusy {
+	if _, err := r.c.CameraStill("look", false); addonapi.CodeOf(err) != addonapi.CodeBusy {
 		t.Errorf("a still during a call: %v", err)
 	}
 	if err := r.c.CameraOpen("look", home.CameraID("camera.door"), 0, time.Now()); addonapi.CodeOf(err) != addonapi.CodeBusy {

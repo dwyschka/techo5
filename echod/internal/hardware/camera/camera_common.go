@@ -8,6 +8,7 @@ import (
 	"image"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +35,8 @@ type Frame struct {
 	mu        sync.Mutex
 	raw       []byte      // the sensor's frame as it came
 	developed *image.RGBA // Full's picture, made once
+	steady    *image.RGBA // FullSteady's picture, made once
+	grid      []uint16    // steadyGrid's cells, made once
 	rgba      *image.RGBA
 	tone      tone
 	toned     bool
@@ -83,7 +86,8 @@ type Camera struct {
 	stopped chan struct{}
 	idle    *time.Timer
 	last    *Frame
-	err     error // why a start failed, for callers waiting on a frame. See errFrom.
+	recent  []*Frame // the last steadyFrames frames with a picture, oldest first (FullSteady)
+	err     error    // why a start failed, for callers waiting on a frame. See errFrom.
 	seq     uint64
 
 	// errFrom says which start err came from: the stopped channel of the run that failed to open.
@@ -639,6 +643,9 @@ func (c *Camera) ListenLatest(ch chan *Frame) (cancel func()) {
 	})
 }
 
+// steadyFrames is how many frames the camera keeps for FullSteady, which averages them.
+const steadyFrames = 4
+
 // BlankFrame is the black frame sent when the sensor stops for the mute or the lens cover.
 func BlankFrame() *Frame {
 	return &Frame{At: time.Now(), rgba: image.NewRGBA(image.Rect(0, 0, Width, Height))}
@@ -653,6 +660,14 @@ func (c *Camera) emit(f *Frame) {
 	c.seq++
 	f.Seq = c.seq
 	c.last = f
+	if f.raw == nil {
+		c.recent = nil // the sensor stopped: what came before is no longer the scene
+	} else {
+		c.recent = append(c.recent, f)
+		if len(c.recent) > steadyFrames {
+			c.recent = slices.Delete(c.recent, 0, len(c.recent)-steadyFrames)
+		}
+	}
 	c.mu.Unlock()
 	c.Frames.Emit(f)
 }

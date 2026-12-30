@@ -19,8 +19,12 @@ type Camera interface {
 	// the add-on's own view, and whether that is up is the sink's to know. Nor does an ask from before
 	// somebody closed the add-on's view bring one back.
 	CameraOpen(id, camera string, d time.Duration, askedAt time.Time) error
-	// CameraStill is the picture the add-on's view shows now.
-	CameraStill(id string) (addonapi.CameraStill, error)
+	// CameraStill is the picture the add-on's view shows now; with full, of the device's own camera, its
+	// newest picture at the sensor's whole size.
+	CameraStill(id string, full bool) (addonapi.CameraStill, error)
+	// CameraBarcode reads a code of kind in the picture the add-on's view shows now (the device's own
+	// camera's whole picture), "" for none; unavailable where the device cannot read codes.
+	CameraBarcode(id, kind string) (string, error)
 	// CameraClose takes the add-on's view down, if it is up.
 	CameraClose(id string)
 }
@@ -83,10 +87,17 @@ func (sc *screenState) cameraAskedOpen(now time.Time, inVoice bool) bool {
 func (s *Server) cameraOp(a *addon, req addonapi.Request) (any, error) {
 	sink := s.cameraSink()
 	var open addonapi.CameraOpen
+	var still addonapi.CameraStillArgs
+	var read addonapi.CameraBarcodeArgs
 	var err error
-	if req.Op == addonapi.OpCameraOpen {
+	switch req.Op {
+	case addonapi.OpCameraBarcode:
+		err = args(req, &read)
+	case addonapi.OpCameraOpen:
 		err = args(req, &open)
-	} else {
+	case addonapi.OpCameraStill:
+		err = args(req, &still)
+	default:
 		err = args(req, &addonapi.None{})
 	}
 	switch {
@@ -148,6 +159,9 @@ func (s *Server) cameraOp(a *addon, req addonapi.Request) (any, error) {
 		return nil, nil
 
 	case addonapi.OpCameraStill:
+		if still.Size != "" && still.Size != addonapi.CameraStillShown && still.Size != addonapi.CameraStillFull {
+			return nil, bad("camera.still's size is %q or %q", addonapi.CameraStillShown, addonapi.CameraStillFull)
+		}
 		s.mu.Lock()
 		if !a.cameraStills.take(s.Now()) {
 			s.mu.Unlock()
@@ -159,7 +173,29 @@ func (s *Server) cameraOp(a *addon, req addonapi.Request) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return sink.CameraStill(id)
+		return sink.CameraStill(id, still.Size == addonapi.CameraStillFull)
+
+	case addonapi.OpCameraBarcode:
+		if read.Kind != addonapi.BarcodeProduct && read.Kind != addonapi.BarcodeQR {
+			return nil, bad("camera.barcode reads %q or %q", addonapi.BarcodeProduct, addonapi.BarcodeQR)
+		}
+		s.mu.Lock()
+		if !a.cameraBarcodes.take(s.Now()) {
+			s.mu.Unlock()
+			s.strike(a)
+			return nil, addonapi.Errorf(addonapi.CodeRateLimited, "camera.barcode %d at once, then once every %v",
+				addonapi.CameraBarcodeBurst, addonapi.CameraBarcodeEvery)
+		}
+		err := s.cameraHiddenLocked()
+		s.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		code, err := sink.CameraBarcode(id, read.Kind)
+		if err != nil {
+			return nil, err
+		}
+		return addonapi.CameraBarcode{Code: code}, nil
 
 	case addonapi.OpCameraClose:
 		sink.CameraClose(id)

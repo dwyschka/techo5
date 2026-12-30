@@ -141,10 +141,28 @@ func (f *Feature) HideAddonCamera(id, why string) bool {
 	return ours
 }
 
+// ownFull is the device's own camera's newest picture at the sensor's whole size, its grain cut by the
+// frames before it that show the same (camera.FullSteady), nil when it has none from the last
+// ownFullWithin: a variable for tests.
+var ownFull = func() *image.RGBA {
+	cam := camera.Get()
+	fr := cam.Last()
+	if fr == nil || time.Since(fr.At) > ownFullWithin {
+		return nil
+	}
+	return cam.FullSteady(fr)
+}
+
+// ownFullWithin is how new the own camera's picture must be for a whole-size still: the view shows its
+// pictures as they come, several a second.
+const ownFullWithin = time.Second
+
 // AddonStill is a copy of the picture add-on id's view shows now, and the camera it is of. It is what is
 // on the screen and nothing more: no picture is fetched for it, there is none while the camera has no
-// picture, and none of the device's own camera while the mute or the lens cover keeps it off.
-func (f *Feature) AddonStill(id string) (string, *image.RGBA, error) {
+// picture, and none of the device's own camera while the mute or the lens cover keeps it off. With full,
+// a still of the device's own camera is the picture the view shows made from, at the sensor's whole size
+// rather than the size shown: the same picture, with the detail a code held up to it needs.
+func (f *Feature) AddonStill(id string, full bool) (string, *image.RGBA, error) {
 	v, up := f.Camera()
 	switch {
 	case !up || id == "" || v.Addon != id:
@@ -153,6 +171,13 @@ func (f *Feature) AddonStill(id string) (string, *image.RGBA, error) {
 		return "", nil, ErrCameraHeldOff
 	case v.Frame == nil || v.Error != "":
 		return "", nil, ErrNoPicture
+	}
+	if full && v.Entity == LocalCamera {
+		img := ownFull()
+		if img == nil {
+			return "", nil, ErrNoPicture
+		}
+		return v.Entity, &image.RGBA{Pix: slices.Clone(img.Pix), Stride: img.Stride, Rect: img.Rect}, nil
 	}
 	var still *image.RGBA
 	ReadFrame(func() {

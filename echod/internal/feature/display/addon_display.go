@@ -826,6 +826,7 @@ func (d *Display) addonStart() {
 	addonPics.changed = d.wake
 	addonPics.mu.Unlock()
 	addonhost.Get().SetScreen(addonSink{d})
+	d.startAddonBarcode()
 	d.panelStart()
 }
 

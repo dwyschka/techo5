@@ -87,7 +87,13 @@ var needs = map[string]string{
 	addonapi.OpCameraList:         addonapi.CapCameraView,
 	addonapi.OpCameraOpen:         addonapi.CapCameraView,
 	addonapi.OpCameraStill:        addonapi.CapCameraView,
+	addonapi.OpCameraBarcode:      addonapi.CapCameraView,
 	addonapi.OpCameraClose:        addonapi.CapCameraView,
+	addonapi.OpBarcodeScan:        addonapi.CapBarcodeScan,
+	addonapi.OpBLEConnect:         addonapi.CapBLEConnect,
+	addonapi.OpBLEDisconnect:      addonapi.CapBLEConnect,
+	addonapi.OpBLEWrite:           addonapi.CapBLEConnect,
+	addonapi.OpBLESubscribe:       addonapi.CapBLEConnect,
 	addonapi.OpUploadsList:        addonapi.CapSoundUpload,
 	addonapi.OpMicStart:           addonapi.CapMicListen,
 	addonapi.OpMicStop:            addonapi.CapMicListen,
@@ -443,8 +449,12 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.faceOp(c.a, req)
 	case addonapi.OpRadioList, addonapi.OpRadioPlay, addonapi.OpRadioStop, addonapi.OpRadioStatus:
 		return s.radioOp(c.a, req)
-	case addonapi.OpCameraList, addonapi.OpCameraOpen, addonapi.OpCameraStill, addonapi.OpCameraClose:
+	case addonapi.OpCameraList, addonapi.OpCameraOpen, addonapi.OpCameraStill, addonapi.OpCameraBarcode, addonapi.OpCameraClose:
 		return s.cameraOp(c.a, req)
+	case addonapi.OpBarcodeScan:
+		return s.barcodeOp(c.a, req)
+	case addonapi.OpBLEConnect, addonapi.OpBLEDisconnect, addonapi.OpBLEWrite, addonapi.OpBLESubscribe:
+		return s.bleOp(c.a, req)
 	case addonapi.OpToneSet, addonapi.OpToneClear:
 		return s.toneOp(c, req)
 	case addonapi.OpVolumeSet:

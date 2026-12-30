@@ -34,6 +34,14 @@ var (
 
 	// qrFoundFor is how long the page says what it read before it closes.
 	qrFoundFor = 1500 * time.Millisecond
+	// eanFoundFor is the same for a product's barcode: its digits are what the person checks against
+	// the pack before the weighing goes, so they stay up longer, drawn large (qrScanPage).
+	eanFoundFor = 3 * time.Second
+
+	// qrPreviewEvery is how often the picture on the page is renewed, apart from the frames that are
+	// read: the camera's small picture (Image) takes a fraction of a full-size frame's work, so the
+	// page moves with the hand holding the code instead of a few times a second, as the frames read do.
+	qrPreviewEvery = 66 * time.Millisecond
 )
 
 // What the page holds the camera through and reads with. Variables so that a test can stand in a
@@ -43,7 +51,8 @@ var (
 	qrScanListen  = func(fn func(*camera.Frame)) func() { return camera.Get().Frames.Listen(fn) }
 	qrRead        = readQR
 	qrEmpty       = func(fr *camera.Frame) bool { w, _ := fr.Dims(); return w == 0 }
-	qrPicture     = func(fr *camera.Frame) *image.RGBA { return fr.Full() }
+	qrPicture     = func(fr *camera.Frame) *image.RGBA { return camera.Get().FullSteady(fr) }
+	qrPreview     = func(fr *camera.Frame) *image.RGBA { return fr.Image() }
 )
 
 // ErrNothingScanned is a scan that ran out of time, or was canceled on the screen, without a code.
@@ -57,13 +66,16 @@ type qrScan struct {
 	once     sync.Once
 	found    chan string // the code, once
 	hideCode bool        // do not display the read text (e.g. a Wi-Fi code carrying a passphrase)
+	ean      bool        // a product's barcode (EAN-13, EAN-8, UPC-A) rather than a QR code
 
 	// What the frames are read with, taken when the scan starts: a frame still being read after it
 	// ended uses what it began with.
-	every   time.Duration
-	isEmpty func(*camera.Frame) bool
-	picture func(*camera.Frame) *image.RGBA
-	read    func(image.Image) (string, bool)
+	every       time.Duration
+	isEmpty     func(*camera.Frame) bool
+	picture     func(*camera.Frame) *image.RGBA
+	read        func(image.Image) (string, bool)
+	small       func(*camera.Frame) *image.RGBA
+	reviewEvery time.Duration
 
 	mu      sync.Mutex
 	started bool // a frame has come
@@ -73,6 +85,14 @@ type qrScan struct {
 	w, h    int
 	preview *image.RGBA
 	code    string // what was read, shown until the page closes
+
+	// The live picture, renewed apart from the reading (qrPreviewEvery): one being developed, when the
+	// last began, and whether one has come, after which the frames read no longer stand in for it.
+	previewing bool
+	previewAt  time.Time
+	live       bool
+	shown      int // pictures put on the page, for the log
+	reads      int // frames read, for the log
 }
 
 // qrScanView is the page as one frame draws it.
@@ -83,6 +103,7 @@ type qrScanView struct {
 	w, h    int
 	preview *image.RGBA
 	code    string
+	ean     bool
 }
 
 func (q *qrScan) stop() { q.once.Do(func() { close(q.done) }) }
@@ -95,7 +116,29 @@ func (q *qrScan) frame(fr *camera.Frame, wake func()) {
 	defer q.mu.Unlock()
 	q.started = true
 	q.empty = q.isEmpty(fr)
-	if q.empty || q.code != "" || q.reading || now.Sub(q.readAt) < q.every {
+	if q.empty || q.code != "" {
+		return
+	}
+	if q.small != nil && !q.previewing && now.Sub(q.previewAt) >= q.reviewEvery {
+		q.previewing, q.previewAt = true, now
+		safe.Go("qr scan picture", func() {
+			defer func() {
+				q.mu.Lock()
+				q.previewing = false
+				q.mu.Unlock()
+			}()
+			img := q.small(fr)
+			if img == nil {
+				return
+			}
+			q.mu.Lock()
+			q.preview, q.live, q.shown = img, true, q.shown+1
+			q.w, q.h = img.Bounds().Dx(), img.Bounds().Dy()
+			q.mu.Unlock()
+			wake()
+		})
+	}
+	if q.reading || now.Sub(q.readAt) < q.every {
 		return
 	}
 	q.reading, q.readAt = true, now
@@ -112,8 +155,10 @@ func (q *qrScan) frame(fr *camera.Frame, wake func()) {
 			code, _ = q.read(img)
 		}
 		q.mu.Lock()
-		if img != nil {
-			q.preview = img
+		q.reads++
+		if img != nil && !q.live {
+			// Until the live picture comes (or where there is none), the frame read is the picture.
+			q.preview, q.shown = img, q.shown+1
 			q.w, q.h = img.Bounds().Dx(), img.Bounds().Dy()
 		}
 		first := code != "" && q.code == ""
@@ -137,7 +182,7 @@ func (q *qrScan) view(now time.Time) qrScanView {
 	}
 	return qrScanView{
 		left: q.until.Sub(now), started: q.started, empty: q.empty,
-		w: q.w, h: q.h, preview: q.preview, code: code,
+		w: q.w, h: q.h, preview: q.preview, code: code, ean: q.ean,
 	}
 }
 
@@ -224,7 +269,7 @@ func shrinkGray(gray []byte, w, h, k int) ([]byte, int, int) {
 // It answers ErrNothingScanned when the time runs out, or Cancel is pressed, first; and the camera's
 // own refusal (the privacy mute, a closed shutter) at once. One scan at a time.
 func (d *Display) ScanQR(ctx context.Context, within time.Duration) (string, error) {
-	q, err := d.beginQRScan(within, false)
+	q, err := d.beginQRScan(within, false, false)
 	if err != nil {
 		return "", err
 	}
@@ -234,7 +279,7 @@ func (d *Display) ScanQR(ctx context.Context, within time.Duration) (string, err
 // startQRScan opens the QR scan page from the device itself and delivers the result to onDone once
 // the page has closed and the camera has been released. It returns false if a scan is already up.
 func (d *Display) startQRScan(within time.Duration, hideCode bool, onDone func(code string, err error)) bool {
-	q, err := d.beginQRScan(within, hideCode)
+	q, err := d.beginQRScan(within, hideCode, false)
 	if err != nil {
 		return false
 	}
@@ -247,11 +292,15 @@ func (d *Display) startQRScan(within time.Duration, hideCode bool, onDone func(c
 	return true
 }
 
-func (d *Display) beginQRScan(within time.Duration, hideCode bool) (*qrScan, error) {
+func (d *Display) beginQRScan(within time.Duration, hideCode, ean bool) (*qrScan, error) {
 	q := &qrScan{
 		until: time.Now().Add(within), done: make(chan struct{}), found: make(chan string, 1),
-		hideCode: hideCode,
-		every:    qrScanEvery, isEmpty: qrEmpty, picture: qrPicture, read: qrRead,
+		hideCode: hideCode, ean: ean,
+		every: qrScanEvery, isEmpty: qrEmpty, picture: qrPicture, read: qrRead,
+		small: qrPreview, reviewEvery: qrPreviewEvery,
+	}
+	if ean {
+		q.read = eanRead
 	}
 	d.mu.Lock()
 	if d.qrscan != nil {
@@ -279,6 +328,15 @@ func (d *Display) runQRScan(ctx context.Context, q *qrScan, within time.Duration
 	defer release()
 	cancel := qrScanListen(func(fr *camera.Frame) { q.frame(fr, d.wake) })
 	defer cancel()
+	opened := time.Now()
+	defer func() {
+		q.mu.Lock()
+		shown, reads := q.shown, q.reads
+		q.mu.Unlock()
+		secs := max(time.Since(opened).Seconds(), 0.001)
+		slog.Info("qr scan: camera", "pictures_per_s", fmt.Sprintf("%.1f", float64(shown)/secs),
+			"reads_per_s", fmt.Sprintf("%.1f", float64(reads)/secs), "ean", q.ean)
+	}()
 
 	ctx, stop := context.WithDeadline(ctx, q.until)
 	defer stop()
@@ -289,8 +347,12 @@ func (d *Display) runQRScan(ctx context.Context, q *qrScan, within time.Duration
 		case code := <-q.found:
 			slog.Info("qr scan: read a code", "length", len(code))
 			if !q.hideCode {
+				shown := qrFoundFor
+				if q.ean {
+					shown = eanFoundFor
+				}
 				select { // say so, unless Cancel comes first
-				case <-time.After(qrFoundFor):
+				case <-time.After(shown):
 				case <-q.done:
 				}
 			}
@@ -361,7 +423,11 @@ func (r *renderer) qrCancelRect() image.Rectangle {
 // do, or what was read, over its foot.
 func (r *renderer) qrScanPage(s scene) {
 	v := s.qrscan
-	r.text(r.body, tr("qr_scan_title"), r.margin, r.s(52), amber)
+	title, hint := tr("qr_scan_title"), tr("qr_scan_hint")
+	if v.ean {
+		title, hint = tr("ean_scan_title"), tr("ean_scan_hint")
+	}
+	r.text(r.body, title, r.margin, r.s(52), amber)
 	right := clockHM(s.now)
 	if v.left > 0 && v.code == "" {
 		right = fmt.Sprintf("%d s  ·  %s", int(v.left.Round(time.Second).Seconds()), right)
@@ -372,7 +438,7 @@ func (r *renderer) qrScanPage(s scene) {
 	box := image.Rect(r.margin, top, r.w-r.margin, bottom)
 	pic := fitIn(box, v.w, v.h)
 
-	msg := tr("qr_scan_hint")
+	msg := hint
 	switch {
 	case v.code != "":
 		msg = fmt.Sprintf(tr("qr_scan_read"), v.code)
@@ -403,6 +469,20 @@ func (r *renderer) qrScanPage(s scene) {
 	for _, l := range lines {
 		r.text(r.small, l, pic.Min.X+(pic.Dx()-r.width(r.small, l))/2, y, c)
 		y += lh
+	}
+	if v.ean && v.code != "" {
+		// The barcode read, large across the middle of the picture, to check against the pack.
+		code := v.code
+		face := r.big
+		if r.width(face, code) > pic.Dx()-r.s(48) {
+			face = r.title
+		}
+		bh := face.Metrics().Height.Ceil() + r.s(28)
+		mid := pic.Min.Y + (band.Min.Y-pic.Min.Y)/2
+		plate := image.Rect(pic.Min.X+r.s(16), mid-bh/2, pic.Max.X-r.s(16), mid+bh/2)
+		draw.Draw(r.dst, plate, image.NewUniform(shift(walnut, 4)), image.Point{}, draw.Src)
+		cy := plate.Min.Y + (bh-face.Metrics().Height.Ceil())/2 + face.Metrics().Ascent.Ceil()
+		r.text(face, code, plate.Min.X+(plate.Dx()-r.width(face, code))/2, cy, amber)
 	}
 	r.labelButton(r.qrCancelRect(), tr("cancel"), btnSecondary)
 }

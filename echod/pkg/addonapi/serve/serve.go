@@ -84,6 +84,9 @@ type Grant struct {
 	HACall []string
 	// Libraries are the folders the add-on's addon.json asks for with library.read.
 	Libraries []addonapi.LibraryUse
+	// BLE is the names of the Bluetooth LE devices it may hear of and connect to (ble1), as its
+	// addon.json lists them and the owner agreed.
+	BLE []string
 	// Levels are the API levels its listing requires (device1 and the rest). Some events go only to an
 	// add-on listed as using them: the turn and near_miss events need device1 beside voice.events.
 	Levels []string
@@ -209,10 +212,12 @@ type Server struct {
 	library           Library // network libraries; nil without one (SetLibrary)
 	radio             Radio   // the device's built-in radio; nil without one (SetRadio)
 	radioWatch        radioWatch
-	camera            Camera // the device's camera viewer; nil without one (SetCamera)
-	mic               Mic    // room audio; nil without microphones (SetMic)
-	micMuted          bool   // true while the device's microphones are muted
-	wake              Wake   // add-on wake words; nil without wake1 support (SetWake)
+	camera            Camera  // the device's camera viewer; nil without one (SetCamera)
+	ble               BLE     // the device's Bluetooth LE for add-ons; nil without (SetBLE)
+	barcode           Barcode // the device's scan page; nil without a camera (SetBarcode)
+	mic               Mic     // room audio; nil without microphones (SetMic)
+	micMuted          bool    // true while the device's microphones are muted
+	wake              Wake    // add-on wake words; nil without wake1 support (SetWake)
 	voice             voiceFeed
 	device            deviceFeed
 
@@ -268,6 +273,10 @@ type addon struct {
 	plays                     bucket                   // media.play
 	radioPlays                bucket                   // radio.play
 	cameraOpens, cameraStills bucket                   // camera.open and camera.still
+	cameraBarcodes            bucket                   // camera.barcode
+	barcodeScans              bucket                   // barcode.scan
+	scanning                  bool                     // its scan page is up (barcode.go)
+	ble                       bleState                 // its Bluetooth LE devices (ble.go)
 	toneSets                  bucket                   // tone.set
 	volumeSets                bucket                   // volume.set
 	claimSets                 bucket                   // buttons.claim
@@ -491,23 +500,26 @@ func (s *Server) Open(g Grant) (string, error) {
 func (s *Server) newAddon(g Grant) *addon {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &addon{grant: g, conns: map[*conn]bool{}, ctx: ctx, cancel: cancel,
-		events:       bucket{rate: addonapi.EventsPerSecond, burst: addonapi.EventsPerSecond},
-		tracks:       bucket{rate: addonapi.NowPlayingSetsPerSecond, burst: addonapi.NowPlayingSetBurst},
-		states:       bucket{rate: addonapi.StatesPerSecond, burst: addonapi.StatesPerSecond},
-		timerOp:      bucket{rate: 1 / addonapi.TimerOpEvery.Seconds(), burst: addonapi.TimerOpBurst},
-		plays:        bucket{rate: 1 / addonapi.MediaPlayEvery.Seconds(), burst: addonapi.MediaPlayBurst},
-		radioPlays:   bucket{rate: 1 / addonapi.RadioPlayEvery.Seconds(), burst: addonapi.RadioPlayBurst},
-		cameraOpens:  bucket{rate: 1 / addonapi.CameraOpenEvery.Seconds(), burst: addonapi.CameraOpenBurst},
-		cameraStills: bucket{rate: 1 / addonapi.CameraStillEvery.Seconds(), burst: 1},
-		toneSets:     bucket{rate: addonapi.ToneSetsPerSecond, burst: addonapi.ToneSetBurst},
-		volumeSets:   bucket{rate: addonapi.VolumeSetsPerSecond, burst: addonapi.VolumeSetBurst},
-		claimSets:    bucket{rate: addonapi.ClaimsPerSecond, burst: addonapi.ClaimBurst},
-		wakeReg:      bucket{rate: 1 / addonapi.WakeRegisterEvery.Seconds(), burst: addonapi.WakeRegisterBurst},
-		wakeRep:      bucket{rate: 1 / addonapi.WakeReportEvery.Seconds(), burst: addonapi.WakeReportBurst},
-		wakeStop:     bucket{rate: 1 / addonapi.WakeStopEvery.Seconds(), burst: addonapi.WakeStopBurst},
-		screen:       screenState{opens: bucket{rate: 1 / addonapi.ScreenOpenEvery.Seconds(), burst: addonapi.ScreenOpenBurst}},
-		ha:           haWatch{calls: bucket{rate: 1 / addonapi.HACallEvery.Seconds(), burst: addonapi.HACallBurst}},
-		sets:         map[string]*bucket{}, shown: map[string]string{}, holds: map[string]*hold{}, calls: map[uint64]*pending{}}
+		events:         bucket{rate: addonapi.EventsPerSecond, burst: addonapi.EventsPerSecond},
+		tracks:         bucket{rate: addonapi.NowPlayingSetsPerSecond, burst: addonapi.NowPlayingSetBurst},
+		states:         bucket{rate: addonapi.StatesPerSecond, burst: addonapi.StatesPerSecond},
+		timerOp:        bucket{rate: 1 / addonapi.TimerOpEvery.Seconds(), burst: addonapi.TimerOpBurst},
+		plays:          bucket{rate: 1 / addonapi.MediaPlayEvery.Seconds(), burst: addonapi.MediaPlayBurst},
+		radioPlays:     bucket{rate: 1 / addonapi.RadioPlayEvery.Seconds(), burst: addonapi.RadioPlayBurst},
+		cameraOpens:    bucket{rate: 1 / addonapi.CameraOpenEvery.Seconds(), burst: addonapi.CameraOpenBurst},
+		cameraStills:   bucket{rate: 1 / addonapi.CameraStillEvery.Seconds(), burst: 1},
+		cameraBarcodes: bucket{rate: 1 / addonapi.CameraBarcodeEvery.Seconds(), burst: addonapi.CameraBarcodeBurst},
+		barcodeScans:   bucket{rate: 1 / addonapi.CameraOpenEvery.Seconds(), burst: addonapi.CameraOpenBurst},
+		ble:            newBLEState(),
+		toneSets:       bucket{rate: addonapi.ToneSetsPerSecond, burst: addonapi.ToneSetBurst},
+		volumeSets:     bucket{rate: addonapi.VolumeSetsPerSecond, burst: addonapi.VolumeSetBurst},
+		claimSets:      bucket{rate: addonapi.ClaimsPerSecond, burst: addonapi.ClaimBurst},
+		wakeReg:        bucket{rate: 1 / addonapi.WakeRegisterEvery.Seconds(), burst: addonapi.WakeRegisterBurst},
+		wakeRep:        bucket{rate: 1 / addonapi.WakeReportEvery.Seconds(), burst: addonapi.WakeReportBurst},
+		wakeStop:       bucket{rate: 1 / addonapi.WakeStopEvery.Seconds(), burst: addonapi.WakeStopBurst},
+		screen:         screenState{opens: bucket{rate: 1 / addonapi.ScreenOpenEvery.Seconds(), burst: addonapi.ScreenOpenBurst}},
+		ha:             haWatch{calls: bucket{rate: 1 / addonapi.HACallEvery.Seconds(), burst: addonapi.HACallBurst}},
+		sets:           map[string]*bucket{}, shown: map[string]string{}, holds: map[string]*hold{}, calls: map[uint64]*pending{}}
 }
 
 // newConn is one connection of a's, not yet started: the caller holds s.mu and starts its writer,
@@ -569,6 +581,8 @@ func (s *Server) closeAddon(a *addon) {
 	s.panelDrop(a, true)
 	s.screenDrop(a)
 	s.cameraDrop(a)
+	s.barcodeDrop(a)
+	s.bleDrop(a)
 	s.turnDrop(a)
 	s.skinDrop(a)
 	s.toneDrop(a)
@@ -783,6 +797,8 @@ func (c *conn) close() {
 			c.s.panelDrop(c.a, false)
 			c.s.screenDrop(c.a)
 			c.s.cameraDrop(c.a)
+			c.s.barcodeDrop(c.a)
+			c.s.bleDrop(c.a)
 			c.s.turnDrop(c.a)
 			c.s.skinDrop(c.a)
 			c.s.toneDrop(c.a)

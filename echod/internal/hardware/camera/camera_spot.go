@@ -834,6 +834,9 @@ func render(raw []byte, t tone) *image.RGBA {
 // Full is the frame at full size: the same picture as Image, which is already the sensor's size.
 func (f *Frame) Full() *image.RGBA { return f.Image() }
 
+// FullSteady is Full: the Spot's frames are not averaged.
+func (c *Camera) FullSteady(fr *Frame) *image.RGBA { return fr.Full() }
+
 // lumaGrid samples one green pair per grid cell, at the cell's middle, from the RGGB frame.
 func lumaGrid(raw []byte, w, h int) []uint8 {
 	out := make([]uint8, w*h)

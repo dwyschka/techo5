@@ -175,19 +175,34 @@ func TestAnAddonsStillIsWhatIsOnTheScreen(t *testing.T) {
 	f.mu.Lock()
 	f.cam = CameraView{Entity: LocalCamera, Addon: "look", Until: time.Now().Add(time.Hour), View: 1, gen: 1}
 	f.mu.Unlock()
-	if _, _, err := f.AddonStill("look"); !errors.Is(err, ErrNoPicture) {
+	if _, _, err := f.AddonStill("look", false); !errors.Is(err, ErrNoPicture) {
 		t.Errorf("with no picture: %v", err)
 	}
 	f.showFrame(LocalCamera, 1, pic, nil)
-	entity, still, err := f.AddonStill("look")
+	entity, still, err := f.AddonStill("look", false)
 	if err != nil || entity != LocalCamera || !slices.Equal(still.Pix, pic.Pix) || &still.Pix[0] == &pic.Pix[0] {
 		t.Errorf("a still of %q: %v", entity, err)
 	}
-	if _, _, err := f.AddonStill("other"); !errors.Is(err, ErrNoCameraView) {
+	if _, _, err := f.AddonStill("other", false); !errors.Is(err, ErrNoCameraView) {
 		t.Errorf("another add-on's: %v", err)
 	}
+	// The whole picture is the sensor's, a copy of it; none when the camera has none new.
+	whole := image.NewRGBA(image.Rect(0, 0, 8, 6))
+	whole.Pix[0] = 9
+	defer func(was func() *image.RGBA) { ownFull = was }(ownFull)
+	ownFull = func() *image.RGBA { return whole }
+	if _, still, err := f.AddonStill("look", true); err != nil || still.Rect != whole.Rect || still.Pix[0] != 9 || &still.Pix[0] == &whole.Pix[0] {
+		t.Errorf("a whole still: %v, %v", still.Rect, err)
+	}
+	ownFull = func() *image.RGBA { return nil }
+	if _, _, err := f.AddonStill("look", true); !errors.Is(err, ErrNoPicture) {
+		t.Errorf("a whole still with no new picture: %v", err)
+	}
 	cameraHeldOff = func() string { return "muted" }
-	if _, _, err := f.AddonStill("look"); !errors.Is(err, ErrCameraHeldOff) {
+	if _, _, err := f.AddonStill("look", true); !errors.Is(err, ErrCameraHeldOff) {
+		t.Errorf("a whole still while muted: %v", err)
+	}
+	if _, _, err := f.AddonStill("look", false); !errors.Is(err, ErrCameraHeldOff) {
 		t.Errorf("muted: %v", err)
 	}
 	f.HideCamera()
@@ -198,8 +213,12 @@ func TestAnAddonsStillIsWhatIsOnTheScreen(t *testing.T) {
 	f.mu.Lock()
 	f.cam = CameraView{Entity: "camera.door", Addon: "look", Until: time.Now().Add(time.Hour), Frame: pic, Error: "timeout", View: 2, gen: 2}
 	f.mu.Unlock()
-	if _, _, err := f.AddonStill("look"); !errors.Is(err, ErrNoPicture) {
+	if _, _, err := f.AddonStill("look", false); !errors.Is(err, ErrNoPicture) {
 		t.Errorf("a picture no longer live: %v", err)
+	}
+	// Another camera has no whole picture but the one shown, and none of it while it is not live.
+	if _, _, err := f.AddonStill("look", true); !errors.Is(err, ErrNoPicture) {
+		t.Errorf("a whole still of a picture no longer live: %v", err)
 	}
 }
 

@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"math"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -1042,9 +1043,12 @@ var lutCache struct {
 	built *[3][2048]uint8
 }
 
-// Full demosaics the frame at the sensor's own size: bilinear, each pixel's missing two colors averaged from its neighbors, leveled the way the
-// half-size picture was, the edges mirrored. Rows are done in bands across every core, two pixels a
-// step, and the result kept on the frame, so every viewer of a frame shares one development.
+// Full demosaics the frame at the sensor's own size, leveled the way the half-size picture was, the edges
+// mirrored: Malvar, He and Cutler's linear filters (developRowSharp), each missing color from its own
+// neighbors corrected by the edges the other colors show, where averaging the neighbors alone smears every
+// edge across a pixel or two: the bars of a code held up to the camera are a pixel or two wide. It takes
+// about twice the time of that average. Rows are done in bands across every core, and the result kept on
+// the frame, so every viewer of a frame shares one development.
 func (f *Frame) Full() *image.RGBA {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1054,10 +1058,17 @@ func (f *Frame) Full() *image.RGBA {
 	if f.developed != nil {
 		return f.developed
 	}
+	f.developed = developFull([][]byte{f.raw}, f.level().tables())
+	return f.developed
+}
+
+// developFull is Full of the average of raws, packed frames of the sensor's, leveled with luts. Rows
+// are done in bands across every core.
+func developFull(raws [][]byte, luts *[3][2048]uint8) *image.RGBA {
 	g := streamed()
 	w, h := g.w, g.h
-	luts := f.level().tables()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	n := uint32(len(raws))
 	bands := runtime.NumCPU()
 	var wg sync.WaitGroup
 	for b := range bands {
@@ -1068,37 +1079,232 @@ func (f *Frame) Full() *image.RGBA {
 			// Each band unpacks its rows and the ones either side it reads into a buffer of its
 			// own; overlapping rows are unpacked twice, which is cheaper than waiting for the
 			// neighbors, and no band writes memory another reads.
-			lo, hi := max(y0-1, 0), min(y1+1, h)
+			lo, hi := max(y0-2, 0), min(y1+2, h)
 			px := make([]uint16, (hi-lo)*w)
+			var one []uint16
+			var sum []uint32
+			if n > 1 {
+				one, sum = make([]uint16, w), make([]uint32, w)
+			}
 			for y := lo; y < hi; y++ {
-				unpackLine(f.raw[y*g.bpl:(y+1)*g.bpl], px[(y-lo)*w:(y-lo+1)*w])
+				row := px[(y-lo)*w : (y-lo+1)*w]
+				if n == 1 {
+					unpackLine(raws[0][y*g.bpl:(y+1)*g.bpl], row)
+					continue
+				}
+				clear(sum)
+				for _, raw := range raws {
+					unpackLine(raw[y*g.bpl:(y+1)*g.bpl], one)
+					for x, v := range one {
+						sum[x] += uint32(v)
+					}
+				}
+				for x, v := range sum {
+					row[x] = uint16((v + n/2) / n)
+				}
 			}
 			for y := y0; y < y1; y++ {
-				developRow(img.Pix[y*img.Stride:], px, lo, w, h, y, luts)
+				developRowSharp(img.Pix[y*img.Stride:], px, lo, w, h, y, luts)
 			}
 		}()
 	}
 	wg.Wait()
-	f.developed = img
 	return img
 }
 
-// developRow is one row of Full: the pixel and its neighbors in the rows above and below (mirrored at
-// the edges, row 1 standing for row -1 and the next-to-last for the one past the end), and the same
-// for columns. px holds rows from lo on.
-func developRow(out []uint8, px []uint16, lo, w, h, y int, luts *[3][2048]uint8) {
-	ym, yp := y-1, y+1
-	if ym < 0 {
-		ym = 1
+// FullSteady tells movement by a grid of steadyGridW by steadyGridH cells, each the mean of the sensor's
+// pixels in it, which averages most of the grain away: a frame has moved when more than one cell in
+// steadyMovedShare changed by more than steadyDiff on the sensor's 10-bit scale, or by more than
+// steadyNoise times the median change of all cells, whichever is more: in a dim room the gain leaves a
+// cell's mean noisy, and the median is that noise however a corner moved. A share, not a mean over the
+// frame: a pack held up moves in a corner of a picture whose rest stands still. A frame brighter or
+// darker all over, by more than one part in steadyLevel (the exposure changed), has moved too.
+const (
+	steadyGridW      = 160
+	steadyGridH      = 90
+	steadyDiff       = 12
+	steadyNoise      = 5
+	steadyMovedShare = 100
+	steadyLevel      = 32
+)
+
+// steadyGrid is the frame's movement grid (see steadyGridW), made once.
+func (f *Frame) steadyGrid() []uint16 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.grid != nil || f.raw == nil {
+		return f.grid
 	}
-	if yp >= h {
-		yp = h - 2
+	g := streamed()
+	sum := make([]uint32, steadyGridW*steadyGridH)
+	n := make([]uint32, steadyGridW*steadyGridH)
+	line := make([]uint16, g.w)
+	for y := range g.h {
+		unpackLine(f.raw[y*g.bpl:(y+1)*g.bpl], line)
+		row := y * steadyGridH / g.h * steadyGridW
+		for x, v := range line {
+			c := row + x*steadyGridW/g.w
+			sum[c] += uint32(v)
+			n[c]++
+		}
 	}
-	ym, y0, yp := ym-lo, y-lo, yp-lo
-	up, cur, dn := px[ym*w:ym*w+w], px[y0*w:y0*w+w], px[yp*w:yp*w+w]
+	grid := make([]uint16, len(sum))
+	for i := range grid {
+		if n[i] > 0 {
+			grid[i] = uint16(sum[i] / n[i])
+		}
+	}
+	f.grid = grid
+	return grid
+}
+
+// moved is whether two movement grids show something that moved between them, or either is missing.
+func moved(a, b []uint16) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return true
+	}
+	diffs := make([]int, len(a))
+	var sumA, sumB int
+	for i := range a {
+		d := int(a[i]) - int(b[i])
+		sumA, sumB = sumA+int(a[i]), sumB+int(b[i])
+		diffs[i] = max(d, -d)
+	}
+	if d := sumA - sumB; max(d, -d)*steadyLevel > max(sumA, sumB) {
+		return true
+	}
+	limit := max(steadyDiff, steadyNoise*medianOf(diffs))
+	changed := 0
+	for _, d := range diffs {
+		if d > limit {
+			changed++
+		}
+	}
+	return changed*steadyMovedShare > len(a)
+}
+
+// medianOf is the middle of vals, which it sorts.
+func medianOf(vals []int) int {
+	slices.Sort(vals)
+	return vals[len(vals)/2]
+}
+
+// FullSteady is fr's Full picture, its grain cut by the frames just before it that show the same: those
+// of the last steadyFrames that have not moved from fr (moved), back to the first that did,
+// are averaged with it before it is developed (four frames halve the grain). Where none did, or fr is not
+// the newest frames' own, it is fr.Full(). Made once a frame, like Full. A frame whose exposure changed is
+// brighter or darker all over, and so moved: what is averaged was taken alike.
+func (c *Camera) FullSteady(fr *Frame) *image.RGBA {
+	if fr == nil {
+		return nil
+	}
+	fr.mu.Lock()
+	raw, done := fr.raw, fr.steady
+	fr.mu.Unlock()
+	if done != nil {
+		return done
+	}
+	if raw == nil {
+		return fr.Full()
+	}
+	c.mu.Lock()
+	recent := slices.Clone(c.recent)
+	c.mu.Unlock()
+	i := slices.Index(recent, fr)
+	if i <= 0 {
+		return fr.Full()
+	}
+	base := fr.steadyGrid()
+	raws := [][]byte{raw}
+	for j := i - 1; j >= 0; j-- {
+		if moved(base, recent[j].steadyGrid()) {
+			break // it moved: this frame and those before it show something else
+		}
+		raws = append(raws, recent[j].raw)
+	}
+	if len(raws) == 1 {
+		return fr.Full()
+	}
+	fr.mu.Lock()
+	luts := fr.level().tables()
+	fr.mu.Unlock()
+	img := developFull(raws, luts)
+	fr.mu.Lock()
+	defer fr.mu.Unlock()
+	if fr.steady == nil {
+		fr.steady = img
+	}
+	return fr.steady
+}
+
+// mirrored is i reflected into 0 to n-1 about its ends (-1 is 1, n is n-2): a reflection by an even
+// step, so a sample keeps its color in the mosaic.
+func mirrored(i, n int) int {
+	switch {
+	case i < 0:
+		return -i
+	case i >= n:
+		return 2*(n-1) - i
+	}
+	return i
+}
+
+// developRowSharp is one row of Full by Malvar, He and Cutler's filters ("High-quality linear
+// interpolation for demosaicing of Bayer-patterned color images", 2004): over the 5 by 5 samples around a
+// pixel, each missing color is the bilinear guess plus a share of the Laplacian of the color the pixel
+// has, so an edge in one color sharpens the others. The weights of each filter sum to one, so a flat
+// field and the black level pass as they are. px holds rows from lo on, two either side of y where the
+// frame has them, mirrored past its ends.
+func developRowSharp(out []uint8, px []uint16, lo, w, h, y int, luts *[3][2048]uint8) {
+	row := func(yy int) []uint16 {
+		yy = mirrored(yy, h) - lo
+		return px[yy*w : yy*w+w]
+	}
+	n2, n1, c, s1, s2 := row(y-2), row(y-1), row(y), row(y+1), row(y+2)
+	redRow := y&1 == 0
 	swap := sensor.blueFirst
 	lr, lg, lb := &luts[0], &luts[1], &luts[2]
-	put := func(x int, r, g, b uint32) {
+	clamp := func(v int32) uint32 {
+		v /= 16
+		if v < 0 {
+			return 0
+		}
+		if v > 1023 {
+			return 1023
+		}
+		return uint32(v)
+	}
+	for x := range w {
+		xm2, xm1, xp1, xp2 := x-2, x-1, x+1, x+2
+		if x < 2 || x >= w-2 {
+			xm2, xm1, xp1, xp2 = mirrored(xm2, w), mirrored(xm1, w), mirrored(xp1, w), mirrored(xp2, w)
+		}
+		C := int32(c[x])
+		nsew := int32(n1[x]) + int32(s1[x]) + int32(c[xm1]) + int32(c[xp1]) // the four beside
+		far := int32(n2[x]) + int32(s2[x]) + int32(c[xm2]) + int32(c[xp2])  // the four two away
+		diag := int32(n1[xm1]) + int32(n1[xp1]) + int32(s1[xm1]) + int32(s1[xp1])
+		ns, we := int32(n1[x])+int32(s1[x]), int32(c[xm1])+int32(c[xp1])
+		nnss, wwee := int32(n2[x])+int32(s2[x]), int32(c[xm2])+int32(c[xp2])
+		var r, g, b uint32
+		// Sixteenths: the paper's eighths with its halves made whole.
+		switch even := x&1 == 0; {
+		case redRow && even: // red: green and blue missing
+			r = uint32(C)
+			g = clamp(8*C + 4*nsew - 2*far)
+			b = clamp(12*C + 4*diag - 3*far)
+		case !redRow && !even: // blue: red and green missing
+			b = uint32(C)
+			g = clamp(8*C + 4*nsew - 2*far)
+			r = clamp(12*C + 4*diag - 3*far)
+		case redRow: // green in a red row: red beside it, blue above and below
+			g = uint32(C)
+			r = clamp(10*C + 8*we - 2*wwee - 2*diag + nnss)
+			b = clamp(10*C + 8*ns - 2*nnss - 2*diag + wwee)
+		default: // green in a blue row: blue beside it, red above and below
+			g = uint32(C)
+			b = clamp(10*C + 8*we - 2*wwee - 2*diag + nnss)
+			r = clamp(10*C + 8*ns - 2*nnss - 2*diag + wwee)
+		}
 		if swap {
 			r, b = b, r
 		}
@@ -1108,28 +1314,6 @@ func developRow(out []uint8, px []uint16, lo, w, h, y int, luts *[3][2048]uint8)
 		out[j+1] = lg[g<<1]
 		out[j+2] = lb[b<<1]
 		out[j+3] = 255
-	}
-	for x := 0; x < w; x += 2 {
-		xm, xp, xpp := x-1, x+1, x+2
-		if xm < 0 {
-			xm = 1
-		}
-		if xpp >= w {
-			xpp = w - 2
-		}
-		c0, c1 := uint32(cur[x]), uint32(cur[xp])
-		l0, r1 := uint32(cur[xm]), uint32(cur[xpp])
-		u0, u1, d0, d1 := uint32(up[x]), uint32(up[xp]), uint32(dn[x]), uint32(dn[xp])
-		um, dm, upp, dpp := uint32(up[xm]), uint32(dn[xm]), uint32(up[xpp]), uint32(dn[xpp])
-		if y&1 == 0 {
-			// A red row: red at x, green at x+1.
-			put(x, c0, (l0+c1+u0+d0)/4, (um+u1+dm+d1)/4)
-			put(xp, (c0+r1)/2, c1, (u1+d1)/2)
-		} else {
-			// A blue row: green at x, blue at x+1.
-			put(x, (u0+d0)/2, c0, (l0+c1)/2)
-			put(xp, (u0+upp+d0+dpp)/4, (c0+r1+u1+d1)/4, c1)
-		}
 	}
 }
 
@@ -1161,14 +1345,14 @@ func (f *Frame) FullYUYV(dst []byte) bool {
 				}
 				return
 			}
-			lo, hi := max(y0-1, 0), min(y1+1, h)
+			lo, hi := max(y0-2, 0), min(y1+2, h)
 			px := make([]uint16, (hi-lo)*w)
 			for y := lo; y < hi; y++ {
 				unpackLine(f.raw[y*g.bpl:(y+1)*g.bpl], px[(y-lo)*w:(y-lo+1)*w])
 			}
 			row := make([]uint8, w*4)
 			for y := y0; y < y1; y++ {
-				developRow(row, px, lo, w, h, y, luts)
+				developRowSharp(row, px, lo, w, h, y, luts)
 				rgbaToYUYV(dst[y*w*2:(y+1)*w*2], row)
 			}
 		}()
@@ -1181,7 +1365,7 @@ func (f *Frame) FullYUYV(dst []byte) bool {
 // camera pages have a JPEG encoder to hand the GPU's picture to.
 var gpuDevelops = layout.AthenaMainline()
 
-// GPUYUYV develops the frame as FullYUYV does, on the GPU (gpu.DevelopDMABuf), into a buffer of the
+// GPUYUYV develops the frame much as FullYUYV does (bilinear, not developRowSharp's filters), on the GPU (gpu.DevelopDMABuf), into a buffer of the
 // GPU's, and returns that buffer's dmabuf (stride bytes a row) for the JPEG encoder to read in place:
 // the picture never comes back through the cores, which read GPU memory uncached on these SoCs. The
 // buffer and its descriptor stay the gpu package's and are reused by the next development, so the

@@ -24,7 +24,7 @@ type cameraBackend interface {
 	cameras(id string) []config.Camera
 	show(id, name, entity string, d time.Duration, askedAt time.Time) error
 	hide(id, why string)
-	still(id string) (string, *image.RGBA, error)
+	still(id string, full bool) (string, *image.RGBA, error)
 	view() (home.CameraView, bool)
 	ended(view uint64) string
 }
@@ -36,8 +36,8 @@ func (realCameraBackend) show(id, name, entity string, d time.Duration, askedAt 
 	return home.Get().ShowAddonCamera(id, name, entity, d, askedAt)
 }
 func (realCameraBackend) hide(id, why string) { home.Get().HideAddonCamera(id, why) }
-func (realCameraBackend) still(id string) (string, *image.RGBA, error) {
-	return home.Get().AddonStill(id)
+func (realCameraBackend) still(id string, full bool) (string, *image.RGBA, error) {
+	return home.Get().AddonStill(id, full)
 }
 func (realCameraBackend) view() (home.CameraView, bool) { return home.Get().Camera() }
 func (realCameraBackend) ended(view uint64) string      { return home.Get().AddonViewEnded(view) }
@@ -47,11 +47,14 @@ type deviceCamera struct {
 	name func(id string) string
 	tell func(id string, st addonapi.CameraState)
 
-	mu    sync.Mutex
-	scr   CameraScreen // the display's side (SetCameraScreen); nil until it is there
-	last  home.CameraView
-	until time.Time
-	timer *time.Timer
+	mu     sync.Mutex
+	scr    CameraScreen          // the display's side (SetCameraScreen); nil until it is there
+	reader BarcodeReader         // the display's code readers (SetBarcodeReader); nil where it has none
+	read   map[string]cameraRead // each add-on's last code read, not yet given (CameraBarcode)
+	now    func() time.Time      // time.Now; a test's clock
+	last   home.CameraView
+	until  time.Time
+	timer  *time.Timer
 }
 
 // CameraList is the cameras the owner ticked for the add-on, by name.
@@ -112,6 +115,72 @@ func (c *deviceCamera) CameraOpen(id, camera string, d time.Duration, askedAt ti
 	return nil
 }
 
+// BarcodeReader reads a code of kind (addonapi.BarcodeProduct, BarcodeQR) in a picture: the scan page's
+// readers, which the display gives the host on the devices that have them.
+type BarcodeReader func(kind string, img image.Image) (string, bool)
+
+// SetBarcodeReader gives the host the display's code readers, for camera.barcode.
+func (h *Host) SetBarcodeReader(r BarcodeReader) {
+	if h.camera == nil {
+		return
+	}
+	h.camera.mu.Lock()
+	h.camera.reader = r
+	h.camera.mu.Unlock()
+}
+
+// cameraRead is a code read once in an add-on's view, and when.
+type cameraRead struct {
+	kind, code string
+	at         time.Time
+}
+
+// cameraReadAgree is how soon a code must be read again to be given: the grain of a dim picture now and
+// then reads as a code that is not there, an EAN-8 with a check digit that fits one time in ten, and
+// never the same one twice.
+const cameraReadAgree = 2 * time.Second
+
+// CameraBarcode reads a code of kind in the picture the add-on's view shows now: of the device's own
+// camera its whole picture, as a whole still. Only the code leaves the device's hands, and only what a
+// still of the same view would show: it is refused when a still would be. A code is given once two reads
+// within cameraReadAgree agree on it; until then the add-on is told none.
+func (c *deviceCamera) CameraBarcode(id, kind string) (string, error) {
+	c.mu.Lock()
+	read := c.reader
+	c.mu.Unlock()
+	if read == nil {
+		return "", addonapi.Errorf(addonapi.CodeUnavailable, "this device cannot read codes")
+	}
+	if !c.seen(false) {
+		return "", errCameraScreenBusy
+	}
+	_, img, err := c.b.still(id, true)
+	if err != nil {
+		return "", cameraRefusal(err)
+	}
+	code, _ := read(kind, img)
+	if code == "" {
+		return "", nil
+	}
+	now := time.Now
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.now != nil {
+		now = c.now
+	}
+	t := now()
+	last, ok := c.read[id]
+	if ok && last.kind == kind && last.code == code && t.Sub(last.at) <= cameraReadAgree {
+		delete(c.read, id)
+		return code, nil
+	}
+	if c.read == nil {
+		c.read = map[string]cameraRead{}
+	}
+	c.read[id] = cameraRead{kind: kind, code: code, at: t}
+	return "", nil
+}
+
 // CameraClose takes the add-on's view down.
 func (c *deviceCamera) CameraClose(id string) {
 	c.b.hide(id, addonapi.CameraWhyAddon)
@@ -120,12 +189,12 @@ func (c *deviceCamera) CameraClose(id string) {
 
 // CameraStill is the picture on the screen as a JPEG, no larger than any other picture on the API. It is
 // refused while the screen is off or something of the device's covers the view: nobody could see what is
-// being taken.
-func (c *deviceCamera) CameraStill(id string) (addonapi.CameraStill, error) {
+// being taken. With full, a still of the device's own camera is its whole picture, not the one shown.
+func (c *deviceCamera) CameraStill(id string, full bool) (addonapi.CameraStill, error) {
 	if !c.seen(false) {
 		return addonapi.CameraStill{}, errCameraScreenBusy
 	}
-	entity, img, err := c.b.still(id)
+	entity, img, err := c.b.still(id, full)
 	if err != nil {
 		return addonapi.CameraStill{}, cameraRefusal(err)
 	}

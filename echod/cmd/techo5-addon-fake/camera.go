@@ -56,7 +56,7 @@ func (c fakeCamera) CameraOpen(id, camera string, d time.Duration, askedAt time.
 
 func (c fakeCamera) CameraClose(string) { c.d.cameraEnd(addonapi.CameraWhyAddon) }
 
-func (c fakeCamera) CameraStill(string) (addonapi.CameraStill, error) {
+func (c fakeCamera) CameraStill(_ string, full bool) (addonapi.CameraStill, error) {
 	c.d.mu.Lock()
 	up := c.d.cameraUp
 	c.d.mu.Unlock()
@@ -64,7 +64,12 @@ func (c fakeCamera) CameraStill(string) (addonapi.CameraStill, error) {
 	if i < 0 {
 		return addonapi.CameraStill{}, addonapi.Errorf(addonapi.CodeUnavailable, "no camera view of the add-on's is up")
 	}
-	const w, h = 640, 360
+	// "This device" stands for the device's own camera: its whole picture is twice the size of the view's,
+	// as on a Show 8.
+	w, h := 640, 360
+	if full && fakeCameras[i].Name == "This device" {
+		w, h = 1280, 720
+	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
 		for x := range w {
@@ -76,6 +81,17 @@ func (c fakeCamera) CameraStill(string) (addonapi.CameraStill, error) {
 		return addonapi.CameraStill{}, err
 	}
 	return addonapi.CameraStill{Camera: up, Width: w, Height: h, JPEG: b.Bytes()}, nil
+}
+
+// CameraBarcode reads nothing: the fake's pictures have no code in them.
+func (c fakeCamera) CameraBarcode(string, string) (string, error) {
+	c.d.mu.Lock()
+	up := c.d.cameraUp
+	c.d.mu.Unlock()
+	if up == "" {
+		return "", addonapi.Errorf(addonapi.CodeUnavailable, "no camera view of the add-on's is up")
+	}
+	return "", nil
 }
 
 // cameraEnd ends the view, if one is up, and tells the add-on why. It says whether one was.

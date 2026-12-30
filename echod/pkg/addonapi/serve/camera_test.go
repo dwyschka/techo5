@@ -18,6 +18,9 @@ type fakeCameraSink struct {
 	opened []time.Duration
 	closed int
 	still  []byte
+	full   []bool   // what each still asked for
+	read   []string // what each camera.barcode read for
+	code   string   // what it reads
 }
 
 func (f *fakeCameraSink) CameraList(string) []addonapi.CameraInfo {
@@ -34,10 +37,18 @@ func (f *fakeCameraSink) CameraOpen(_, camera string, d time.Duration, askedAt t
 	return nil
 }
 
-func (f *fakeCameraSink) CameraStill(string) (addonapi.CameraStill, error) {
+func (f *fakeCameraSink) CameraStill(_ string, full bool) (addonapi.CameraStill, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.full = append(f.full, full)
 	return addonapi.CameraStill{Camera: f.up, Width: 4, Height: 2, JPEG: f.still}, nil
+}
+
+func (f *fakeCameraSink) CameraBarcode(_, kind string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.read = append(f.read, kind)
+	return f.code, nil
 }
 
 func (f *fakeCameraSink) CameraClose(string) {
@@ -132,6 +143,59 @@ func TestCameraStill(t *testing.T) {
 	r.advance(time.Second)
 	if _, err := c.CameraStill(ctx(t)); err != nil {
 		t.Errorf("a second later: %v", err)
+	}
+	// The whole picture is asked for by size, within the same once a second; another size is refused.
+	r.advance(time.Second)
+	if _, err := c.CameraStillOf(ctx(t), addonapi.CameraStillFull); err != nil {
+		t.Errorf("a whole still: %v", err)
+	}
+	r.advance(time.Second)
+	if _, err := c.CameraStillOf(ctx(t), "huge"); code(err) != addonapi.CodeBadRequest {
+		t.Errorf("a still of another size: %v", err)
+	}
+	if !slices.Equal(sink.full, []bool{false, false, true}) {
+		t.Errorf("stills asked for whole: %v", sink.full)
+	}
+}
+
+// camera.barcode reads a product's code or a QR code, CameraBarcodeBurst at once and then one every
+// CameraBarcodeEvery, apart from camera.still's once a second; it needs camera.view.
+func TestCameraBarcode(t *testing.T) {
+	r := newRig(t, everything)
+	sink := &fakeCameraSink{up: "cam-a", code: "4006381333931"}
+	r.s.SetCamera(sink)
+	r.freeze()
+	c := r.dial()
+	if _, err := c.CameraStill(ctx(t)); err != nil {
+		t.Fatal(err)
+	}
+	for i := range addonapi.CameraBarcodeBurst {
+		if code, err := c.CameraBarcode(ctx(t), addonapi.BarcodeProduct); err != nil || code != "4006381333931" {
+			t.Fatalf("read %d: %q, %v", i, code, err)
+		}
+	}
+	if _, err := c.CameraBarcode(ctx(t), addonapi.BarcodeProduct); code(err) != addonapi.CodeRateLimited {
+		t.Errorf("past the burst: %v", err)
+	}
+	r.advance(addonapi.CameraBarcodeEvery)
+	sink.mu.Lock()
+	sink.code = ""
+	sink.mu.Unlock()
+	if got, err := c.CameraBarcode(ctx(t), addonapi.BarcodeQR); err != nil || got != "" {
+		t.Errorf("with nothing to read: %q, %v", got, err)
+	}
+	r.advance(time.Second)
+	if _, err := c.CameraBarcode(ctx(t), "aztec"); code(err) != addonapi.CodeBadRequest {
+		t.Errorf("another kind: %v", err)
+	}
+	if want := []string{"product", "product", "product", "qr"}; !slices.Equal(sink.read, want) {
+		t.Errorf("read for %v", sink.read)
+	}
+
+	r2 := newRig(t, func(dir string) Grant { g := everything(dir); g.Caps = []string{addonapi.CapScreen}; return g })
+	r2.s.SetCamera(&fakeCameraSink{up: "cam-a"})
+	if _, err := r2.dial().CameraBarcode(ctx(t), addonapi.BarcodeProduct); code(err) != addonapi.CodeDenied {
+		t.Errorf("without camera.view: %v", err)
 	}
 }
 

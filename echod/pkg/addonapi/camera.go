@@ -26,6 +26,7 @@ const (
 	OpCameraList     = "camera.list"
 	OpCameraOpen     = "camera.open"
 	OpCameraStill    = "camera.still"
+	OpCameraBarcode  = "camera.barcode"
 	OpCameraClose    = "camera.close"
 	EventCameraState = "camera.state"
 )
@@ -36,6 +37,10 @@ const (
 	CameraOpenBurst  = 5
 	CameraOpenEvery  = time.Second
 	CameraStillEvery = time.Second
+	// CameraBarcodeBurst and CameraBarcodeEvery hold camera.barcode: each reads a whole picture on the
+	// device, which takes a good part of a core for a moment.
+	CameraBarcodeBurst = 3
+	CameraBarcodeEvery = 300 * time.Millisecond
 	// MinCameraSeconds and MaxCameraSeconds are what camera.open's seconds may be when it gives any.
 	MinCameraSeconds = 5
 	MaxCameraSeconds = 24 * 60 * 60
@@ -67,6 +72,34 @@ type CameraList struct {
 type CameraOpen struct {
 	Camera  string `json:"camera"`
 	Seconds int    `json:"seconds,omitempty"`
+}
+
+// camera.still's sizes (CameraStillArgs.Size): the picture as the view shows it, or the device's own
+// camera's whole picture.
+const (
+	CameraStillShown = "shown"
+	CameraStillFull  = "full"
+)
+
+// CameraStillArgs is the arguments to camera.still. Size is CameraStillShown (or empty): the picture the
+// view shows now, at the size it is shown. CameraStillFull is, for the device's own camera, its newest
+// picture at the sensor's whole size (1280 by 720 on a Show 8, where the view shows 640 by 360 made
+// larger), for reading what is small in it, such as a barcode; for any other camera it is what the view
+// shows. A device from before it refuses Size (bad_request), as any key it does not know: ask again
+// without it there.
+type CameraStillArgs struct {
+	Size string `json:"size,omitempty"`
+}
+
+// CameraBarcodeArgs is the arguments to camera.barcode: what to read, BarcodeProduct (an EAN-13, an EAN-8
+// or a UPC-A, the last as the EAN-13 it is) or BarcodeQR.
+type CameraBarcodeArgs struct {
+	Kind string `json:"kind"`
+}
+
+// CameraBarcode answers camera.barcode: the code read, "" for none.
+type CameraBarcode struct {
+	Code string `json:"code,omitempty"`
 }
 
 // CameraStill answers camera.still: the picture on the screen, as a JPEG of at most MaxImage bytes
@@ -112,6 +145,26 @@ func (c *Client) CameraStill(ctx context.Context) (CameraStill, error) {
 	var s CameraStill
 	err := c.Call(ctx, OpCameraStill, None{}, &s)
 	return s, err
+}
+
+// CameraStillOf is CameraStill at a size of CameraStillShown and CameraStillFull: with full, the device's
+// own camera's whole picture rather than the one the view shows. A device from before sizes answers
+// bad_request.
+func (c *Client) CameraStillOf(ctx context.Context, size string) (CameraStill, error) {
+	var s CameraStill
+	err := c.Call(ctx, OpCameraStill, CameraStillArgs{Size: size}, &s)
+	return s, err
+}
+
+// CameraBarcode reads a code of kind (BarcodeProduct, BarcodeQR) in the picture the add-on's view shows
+// now, on the device, with the camera.view capability (camera1): of the device's own camera, in its whole
+// picture, as camera.still's CameraStillFull. It gives the code read, "" for none, and never the picture.
+// It answers as camera.still does while there is nothing to read; unavailable on a device that cannot read
+// codes (the Spot, a Dot, one from before camera.barcode answers unknown_op).
+func (c *Client) CameraBarcode(ctx context.Context, kind string) (string, error) {
+	var b CameraBarcode
+	err := c.Call(ctx, OpCameraBarcode, CameraBarcodeArgs{Kind: kind}, &b)
+	return b.Code, err
 }
 
 // CameraClose closes the add-on's own view, and no other, with the camera.view capability (camera1).

@@ -64,6 +64,9 @@ type Frame struct {
 }
 
 func (f *Frame) Full() *image.RGBA { return f.Image() }
+
+// FullSteady is Full: the panel's frames are not averaged.
+func (c *Camera) FullSteady(fr *Frame) *image.RGBA { return fr.Full() }
 func (f *Frame) Image() *image.RGBA {
 	f.decodeMu.Lock()
 	defer f.decodeMu.Unlock()

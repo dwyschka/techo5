@@ -54,6 +54,8 @@ var CapabilityLines = map[string]string{
 	addonapi.CapHACall:           "web_addon_cap_ha_call",
 	addonapi.CapLibraryRead:      "web_addon_cap_library_read",
 	addonapi.CapCameraView:       "web_addon_cap_camera_view",
+	addonapi.CapBarcodeScan:      "web_addon_cap_barcode_scan",
+	addonapi.CapBLEConnect:       "web_addon_cap_ble_connect",
 	addonapi.CapButtons:          "web_addon_cap_buttons",
 	addonapi.CapDeviceState:      "web_addon_cap_device_state",
 	addonapi.CapAlarmsRead:       "web_addon_cap_alarms_read",

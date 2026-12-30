@@ -5,11 +5,13 @@ package camera
 import (
 	"bytes"
 	"image"
+	"math"
 	"math/rand"
 	"testing"
 )
 
-// fullReference is Full as it was written first, a pixel at a time, kept to hold the fast one to it.
+// fullReference is Full a pixel at a time: Malvar, He and Cutler's filters as the paper gives them, in
+// eighths, the edges mirrored. It holds the banded Full to them.
 func fullReference(f *Frame) *image.RGBA {
 	g := streamed()
 	w, h := g.w, g.h
@@ -17,42 +19,53 @@ func fullReference(f *Frame) *image.RGBA {
 	for y := 0; y < h; y++ {
 		unpackLine(f.raw[y*g.bpl:(y+1)*g.bpl], px[y*w:(y+1)*w])
 	}
-	at := func(x, y int) uint32 {
+	at := func(x, y int) float64 {
 		if x < 0 {
-			x = 1
+			x = -x
 		} else if x >= w {
-			x = w - 2
+			x = 2*(w-1) - x
 		}
 		if y < 0 {
-			y = 1
+			y = -y
 		} else if y >= h {
-			y = h - 2
+			y = 2*(h-1) - y
 		}
-		return uint32(px[y*w+x])
+		return float64(px[y*w+x])
 	}
+	// The paper's kernels: a weight for the pixel, its four beside, four diagonal, and the four two away,
+	// split by direction where it matters.
+	cross := func(x, y int) float64 { // green at red or blue
+		return (4*at(x, y) + 2*(at(x-1, y)+at(x+1, y)+at(x, y-1)+at(x, y+1)) -
+			(at(x-2, y) + at(x+2, y) + at(x, y-2) + at(x, y+2))) / 8
+	}
+	diagonal := func(x, y int) float64 { // red at blue, blue at red
+		return (6*at(x, y) + 2*(at(x-1, y-1)+at(x+1, y-1)+at(x-1, y+1)+at(x+1, y+1)) -
+			1.5*(at(x-2, y)+at(x+2, y)+at(x, y-2)+at(x, y+2))) / 8
+	}
+	beside := func(x, y int) float64 { // at green, the color left and right of it
+		return (5*at(x, y) + 4*(at(x-1, y)+at(x+1, y)) - (at(x-2, y) + at(x+2, y)) -
+			(at(x-1, y-1) + at(x+1, y-1) + at(x-1, y+1) + at(x+1, y+1)) + 0.5*(at(x, y-2)+at(x, y+2))) / 8
+	}
+	above := func(x, y int) float64 { // at green, the color above and below it
+		return (5*at(x, y) + 4*(at(x, y-1)+at(x, y+1)) - (at(x, y-2) + at(x, y+2)) -
+			(at(x-1, y-1) + at(x+1, y-1) + at(x-1, y+1) + at(x+1, y+1)) + 0.5*(at(x-2, y)+at(x+2, y))) / 8
+	}
+	clip := func(v float64) uint32 { return uint32(min(max(math.Floor(v*16)/16, 0), 1023)) }
 	luts := f.level().tables()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			var r, g, b uint32
-			c := at(x, y)
+			c := uint32(at(x, y))
 			switch (y&1)<<1 | x&1 {
 			case 0:
-				r = c
-				g = (at(x-1, y) + at(x+1, y) + at(x, y-1) + at(x, y+1)) / 4
-				b = (at(x-1, y-1) + at(x+1, y-1) + at(x-1, y+1) + at(x+1, y+1)) / 4
+				r, g, b = c, clip(cross(x, y)), clip(diagonal(x, y))
 			case 1:
-				g = c
-				r = (at(x-1, y) + at(x+1, y)) / 2
-				b = (at(x, y-1) + at(x, y+1)) / 2
+				r, g, b = clip(beside(x, y)), c, clip(above(x, y))
 			case 2:
-				g = c
-				b = (at(x-1, y) + at(x+1, y)) / 2
-				r = (at(x, y-1) + at(x, y+1)) / 2
+				r, g, b = clip(above(x, y)), c, clip(beside(x, y))
 			default:
-				b = c
-				g = (at(x-1, y) + at(x+1, y) + at(x, y-1) + at(x, y+1)) / 4
-				r = (at(x-1, y-1) + at(x+1, y-1) + at(x-1, y+1) + at(x+1, y+1)) / 4
+				r, g, b = clip(diagonal(x, y)), clip(cross(x, y)), c
 			}
 			if sensor.blueFirst {
 				r, b = b, r
@@ -67,7 +80,7 @@ func fullReference(f *Frame) *image.RGBA {
 	return img
 }
 
-// The banded, two-a-step Full gives exactly the pixels the plain one did, for either Bayer order.
+// The banded Full gives exactly the reference's pixels, for either Bayer order.
 func TestFullMatchesTheReference(t *testing.T) {
 	saved := sensor
 	defer func() { sensor = saved }()

@@ -274,3 +274,64 @@ func TestAStyledQRCodeHeldCloseReads(t *testing.T) {
 		t.Fatalf("readQR = %q, %v; want the code read", got, ok)
 	}
 }
+
+// The picture on the page is renewed from the camera's small picture while a slow read is still on, so
+// the page moves with the hand holding the code; the frames read stand in only until the first comes.
+func TestTheScanPicturesRunAheadOfTheReading(t *testing.T) {
+	big := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	standInScanCamera(t, func() *image.RGBA { return big })
+	small := image.NewRGBA(image.Rect(0, 0, 640, 360))
+	preview, every, read := qrPreview, qrPreviewEvery, qrRead
+	t.Cleanup(func() { qrPreview, qrPreviewEvery, qrRead = preview, every, read })
+	qrPreview = func(*camera.Frame) *image.RGBA { return small }
+	qrPreviewEvery = time.Millisecond
+	slow := make(chan struct{})
+	qrRead = func(image.Image) (string, bool) { <-slow; return "", false }
+
+	d := scanDisplay()
+	done := make(chan struct{})
+	go func() {
+		_, _ = d.ScanQR(context.Background(), 2*time.Second)
+		close(done)
+	}()
+	deadline := time.Now().Add(time.Second)
+	var v *qrScanView
+	for time.Now().Before(deadline) {
+		if v = d.qrScanView(time.Now()); v != nil && v.preview == small {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if v == nil || v.preview != small || v.w != 640 || v.h != 360 {
+		t.Fatalf("the page shows %+v, not the small picture, while the read is still on", v)
+	}
+	d.mu.Lock()
+	q := d.qrscan
+	d.mu.Unlock()
+	var shown, reads int
+	for time.Now().Before(deadline.Add(time.Second)) {
+		q.mu.Lock()
+		shown, reads = q.shown, q.reads
+		q.mu.Unlock()
+		if shown >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if shown < 3 || reads != 0 {
+		t.Errorf("shown %d pictures and read %d frames; want pictures while the first read is still on", shown, reads)
+	}
+	close(slow)
+	q.stop()
+	<-done
+}
+
+// A barcode read is drawn large on the scan page, on every Show, without failing.
+func TestTheBarcodeReadIsDrawnLarge(t *testing.T) {
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
+	pic := image.NewRGBA(image.Rect(0, 0, 1280, 720))
+	for _, panel := range showPanels() {
+		r := newRenderer(image.NewRGBA(image.Rect(0, 0, panel.wide, panel.high)))
+		r.qrScanPage(scene{qrscan: &qrScanView{started: true, w: 1280, h: 720, preview: pic, code: "4029764001906", ean: true}})
+	}
+}

@@ -64,6 +64,7 @@ func (c *Camera) Snapshot(ctx context.Context) (*Frame, error) { return nil, err
 func (c *Camera) Last() *Frame                                 { return nil }
 func (c *Camera) Running() bool                                { return false }
 func (f *Frame) Full() *image.RGBA                             { return f.RGBA }
+func (c *Camera) FullSteady(fr *Frame) *image.RGBA             { return fr.Full() }
 func (f *Frame) Image() *image.RGBA                            { return f.RGBA }
 func (f *Frame) Luma(w, h int) []uint8                         { return nil }
 func (f *Frame) Blank() bool                                   { return false }
